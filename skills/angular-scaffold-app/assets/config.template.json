@@ -1,0 +1,16 @@
+{
+  "apiBaseUrl": "${API_BASE_URL}",
+  "auth": {
+    "authority": "${OIDC_AUTHORITY}",
+    "clientId": "${OIDC_CLIENT_ID}",
+    "scope": "${OIDC_SCOPE}",
+    "roleClaim": "${OIDC_ROLE_CLAIM}"
+  },
+  "i18n": {
+    "availableLangs": ["en", "es"],
+    "defaultLang": "en"
+  },
+  "telemetry": {
+    "connectionString": "${TELEMETRY_CONNECTION_STRING}"
+  }
+}

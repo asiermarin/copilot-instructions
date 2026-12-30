@@ -1,572 +1,635 @@
 # Feature Templates
 
-Replace `Asset` / `asset` / `assets` / `ASSETS` with the real names. Paths are relative to `src/app/`. Adjust imports to the real relative paths.
+Copy-paste templates for a CRUD feature in the feature-first layout. Replace `Asset`/`asset`/`assets`/`ASSETS` with the real names. Imports are omitted when obvious.
+
+```
+src/app/features/assets/
+├── assets.routes.ts
+├── data/
+│   ├── asset.models.ts
+│   ├── asset.mappers.ts
+│   ├── asset-schema.ts
+│   ├── assets-api.ts
+│   └── assets-store.ts
+├── ui/
+│   └── asset-status-badge/asset-status-badge.ts | .scss | .spec.ts
+├── asset-list-page/asset-list-page.ts | .html | .scss | .spec.ts
+├── asset-detail-page/asset-detail-page.ts | .html | .spec.ts
+└── asset-edit-page/asset-edit-page.ts | .html | .spec.ts
+public/i18n/assets/en.json, es.json
+```
 
 ## Models
 
-`core/models/paginated-response.interface.ts` (exists once per app)
+`data/asset.models.ts`: mirror the backend contract. If the API publishes OpenAPI, generate types with `openapi-typescript` into `data/generated/` and re-export the ones the feature uses.
 
 ```ts
-export interface IPaginatedResponse<T> {
-  readonly items: T[];
+export type AssetStatus = 'active' | 'maintenance' | 'retired';
+
+export interface AssetSummary {
+  readonly id: string;
+  readonly name: string;
+  readonly code: string;
+  readonly status: AssetStatus;
+}
+
+export interface AssetDetail extends AssetSummary {
+  readonly description: string | null;
+  readonly purchasedOn: string; // ISO 8601 date
+  readonly updatedAt: string;
+}
+
+export interface AssetQuery {
+  readonly page: number; // 1-based
+  readonly pageSize: number;
+  readonly search: string;
+  readonly sort?: 'name' | '-name' | 'code' | '-code';
+}
+
+export interface CreateAssetRequest {
+  readonly name: string;
+  readonly code: string;
+  readonly description: string | null;
+  readonly purchasedOn: string;
+}
+
+export type UpdateAssetRequest = CreateAssetRequest & { readonly status: AssetStatus };
+
+export interface AssetFormModel {
+  name: string;
+  code: string;
+  description: string;
+  purchasedOn: string;
+  status: AssetStatus;
+}
+```
+
+`PagedResult<T>` and paging constants live in `shared/data/paged-result.ts`:
+
+```ts
+export interface PagedResult<T> {
+  readonly items: readonly T[];
   readonly totalCount: number;
 }
+
+export const DEFAULT_PAGE_SIZE = 20;
+export const PAGE_SIZE_OPTIONS: readonly number[] = [10, 20, 50];
 ```
 
-`core/models/enums/order-by-dir.enum.ts` (exists once per app)
+## Mappers
+
+`data/asset.mappers.ts`: pure functions, unit-tested without TestBed.
 
 ```ts
-export enum OrderByDir {
-  Ascending = 'Ascending',
-  Descending = 'Descending',
+export const EMPTY_ASSET_FORM: AssetFormModel = { name: '', code: '', description: '', purchasedOn: '', status: 'active' };
+
+export function toAssetFormModel(asset: AssetDetail): AssetFormModel {
+  return {
+    name: asset.name,
+    code: asset.code,
+    description: asset.description ?? '',
+    purchasedOn: asset.purchasedOn,
+    status: asset.status,
+  };
+}
+
+export function toCreateAssetRequest(model: AssetFormModel): CreateAssetRequest {
+  return {
+    name: model.name.trim(),
+    code: model.code.trim().toUpperCase(),
+    description: model.description.trim() || null,
+    purchasedOn: model.purchasedOn,
+  };
+}
+
+export function toUpdateAssetRequest(model: AssetFormModel): UpdateAssetRequest {
+  return { ...toCreateAssetRequest(model), status: model.status };
 }
 ```
 
-`core/models/asset/request/get-paginated-assets-request.interface.ts`
+## Form Schema
+
+`data/asset-schema.ts`: Signal Forms validation reused by create and update.
 
 ```ts
-import { OrderByDir } from '../../enums/order-by-dir.enum';
+import { maxLength, pattern, required, schema } from '@angular/forms/signals';
 
-export interface IGetPaginatedAssetsRequest {
-  readonly page: number;
-  readonly itemsPerPage: number;
-  readonly tenantGuid?: string;
-  readonly filter?: string;
-  readonly orderBy?: string;
-  readonly orderByDir?: OrderByDir;
-}
+export const ASSET_CODE_PATTERN = /^[A-Z0-9-]{3,20}$/i;
+
+export const assetSchema = schema<AssetFormModel>((path) => {
+  required(path.name);
+  maxLength(path.name, 100);
+  required(path.code);
+  pattern(path.code, ASSET_CODE_PATTERN);
+  maxLength(path.description, 500);
+  required(path.purchasedOn);
+});
 ```
 
-`core/models/asset/request/asset-creation-request.interface.ts`
+Cross-field or server-side rules (`validate`, `validateHttp` with `debounce`) go in the same schema. Check the exact signatures against the installed `@angular/forms/signals` version.
+
+## API Client
+
+`data/assets-api.ts`: the only place that knows URLs and HTTP verbs for this resource.
 
 ```ts
-export interface IAssetCreationRequest {
-  readonly tenantGuid: string;
-  readonly name: string;
-  readonly description?: string;
-}
-```
+const ASSETS_PATH = '/api/v1/assets';
 
-`core/models/asset/request/asset-update-request.interface.ts`
+@Service()
+export class AssetsApi {
+  readonly #http = inject(HttpClient);
+  readonly #baseUrl = `${inject(APP_CONFIG).apiBaseUrl}${ASSETS_PATH}`;
 
-```ts
-export interface IAssetUpdateRequest {
-  readonly guid: string;
-  readonly name: string;
-  readonly description?: string;
-}
-```
-
-`core/models/asset/response/asset-response.interface.ts`
-
-```ts
-export interface IAssetResponse {
-  readonly guid: string;
-  readonly name: string;
-  readonly description?: string;
-  readonly tenantName: string;
-  readonly createdAt: string;
-}
-```
-
-## API Service
-
-`core/services/assets/assets.service.ts`
-
-```ts
-import { HttpClient, HttpParams } from '@angular/common/http';
-import { Injectable, inject } from '@angular/core';
-import { Observable, catchError, tap } from 'rxjs';
-import { environment } from '../../../../environments/environment';
-import { IPaginatedResponse } from '../../models/paginated-response.interface';
-import { IAssetCreationRequest } from '../../models/asset/request/asset-creation-request.interface';
-import { IAssetUpdateRequest } from '../../models/asset/request/asset-update-request.interface';
-import { IGetPaginatedAssetsRequest } from '../../models/asset/request/get-paginated-assets-request.interface';
-import { IAssetResponse } from '../../models/asset/response/asset-response.interface';
-import { ErrorHandlerService } from '../error-handler/error-handler.service';
-import { ToastService } from '../toast/toast.service';
-
-@Injectable({ providedIn: 'root' })
-export class AssetsService {
-  private readonly http = inject(HttpClient);
-  private readonly errorHandler = inject(ErrorHandlerService);
-  private readonly toastService = inject(ToastService);
-
-  private readonly assetsUrl = `${environment.subscriptionsApiUri}/api/v1.0/assets`;
-
-  public getPaginatedAssets(request: IGetPaginatedAssetsRequest): Observable<IPaginatedResponse<IAssetResponse>> {
-    return this.http
-      .get<IPaginatedResponse<IAssetResponse>>(`${this.assetsUrl}/paginated`, { params: AssetsService.toParams(request) })
-      .pipe(catchError(error => this.errorHandler.handleError(error)));
-  }
-
-  public getAsset(assetGuid: string): Observable<IAssetResponse> {
-    return this.http
-      .get<IAssetResponse>(`${this.assetsUrl}/${assetGuid}`)
-      .pipe(catchError(error => this.errorHandler.handleError(error)));
-  }
-
-  public createAsset(request: IAssetCreationRequest): Observable<IAssetResponse> {
-    return this.http.post<IAssetResponse>(this.assetsUrl, request).pipe(
-      tap(() => this.toastService.showToast('assets.messages.created', 'success')),
-      catchError(error => this.errorHandler.handleError(error))
-    );
-  }
-
-  public updateAsset(request: IAssetUpdateRequest): Observable<void> {
-    return this.http.put<void>(this.assetsUrl, request).pipe(
-      tap(() => this.toastService.showToast('assets.messages.updated', 'success')),
-      catchError(error => this.errorHandler.handleError(error))
-    );
-  }
-
-  public deleteAsset(assetGuid: string): Observable<void> {
-    return this.http.delete<void>(`${this.assetsUrl}/${assetGuid}`).pipe(
-      tap(() => this.toastService.showToast('assets.messages.deleted', 'success')),
-      catchError(error => this.errorHandler.handleError(error))
-    );
-  }
-
-  private static toParams(request: IGetPaginatedAssetsRequest): HttpParams {
-    let params = new HttpParams().set('page', request.page).set('itemsPerPage', request.itemsPerPage);
-
-    if (request.tenantGuid) {
-      params = params.set('tenantGuid', request.tenantGuid);
+  getAssets(query: AssetQuery): Observable<PagedResult<AssetSummary>> {
+    let params = new HttpParams().set('page', query.page).set('pageSize', query.pageSize);
+    if (query.search) {
+      params = params.set('search', query.search);
     }
-    if (request.filter) {
-      params = params.set('filter', request.filter);
+    if (query.sort) {
+      params = params.set('sort', query.sort);
     }
-    if (request.orderBy) {
-      params = params.set('orderBy', request.orderBy);
-    }
-    if (request.orderByDir) {
-      params = params.set('orderByDir', request.orderByDir);
-    }
+    return this.#http.get<PagedResult<AssetSummary>>(this.#baseUrl, { params });
+  }
 
-    return params;
+  getAsset(id: string): Observable<AssetDetail> {
+    return this.#http.get<AssetDetail>(`${this.#baseUrl}/${encodeURIComponent(id)}`);
+  }
+
+  createAsset(request: CreateAssetRequest): Observable<AssetDetail> {
+    return this.#http.post<AssetDetail>(this.#baseUrl, request);
+  }
+
+  updateAsset(id: string, request: UpdateAssetRequest): Observable<AssetDetail> {
+    return this.#http.put<AssetDetail>(`${this.#baseUrl}/${encodeURIComponent(id)}`, request);
+  }
+
+  deleteAsset(id: string): Observable<void> {
+    return this.#http.delete<void>(`${this.#baseUrl}/${encodeURIComponent(id)}`);
   }
 }
 ```
 
-If `ToastService` doesn't translate keys itself, translate with `TranslateService.instant()` inside `ToastService`, not in each API service.
+No `catchError` and no toasts here: `apiErrorInterceptor` maps and notifies errors, and pages show success messages.
 
-## State Service
+## Store
 
-Only when state is shared across routes/components. `core/services/shared/selected-asset-state.service.ts`
+`data/assets-store.ts`: route-scoped state for the list plus the write intents.
 
 ```ts
-import { Injectable, computed, signal } from '@angular/core';
-import { IAssetResponse } from '../../models/asset/response/asset-response.interface';
+@Service({ autoProvided: false })
+export class AssetsStore {
+  readonly #api = inject(AssetsApi);
+  readonly #query = signal<AssetQuery>({ page: 1, pageSize: DEFAULT_PAGE_SIZE, search: '' });
 
-@Injectable({ providedIn: 'root' })
-export class SelectedAssetStateService {
-  private readonly selectedAssetSignal = signal<IAssetResponse | null>(null);
+  readonly query = this.#query.asReadonly();
+  readonly assets = rxResource({
+    params: () => this.#query(),
+    stream: ({ params }) => this.#api.getAssets(params),
+  });
+  readonly items = computed(() => (this.assets.hasValue() ? this.assets.value().items : []));
+  readonly totalCount = computed(() => (this.assets.hasValue() ? this.assets.value().totalCount : 0));
 
-  readonly selectedAsset = this.selectedAssetSignal.asReadonly();
-  readonly hasSelectedAsset = computed(() => this.selectedAssetSignal() !== null);
-
-  setSelectedAsset(asset: IAssetResponse): void {
-    this.selectedAssetSignal.set(asset);
+  search(term: string): void {
+    this.#query.update((query) => ({ ...query, search: term.trim(), page: 1 }));
   }
 
-  clearSelectedAsset(): void {
-    this.selectedAssetSignal.set(null);
+  changePage(page: number, pageSize: number): void {
+    this.#query.update((query) => ({ ...query, page, pageSize }));
+  }
+
+  async create(model: AssetFormModel): Promise<AssetDetail> {
+    const created = await firstValueFrom(this.#api.createAsset(toCreateAssetRequest(model)));
+    this.assets.reload();
+    return created;
+  }
+
+  async update(id: string, model: AssetFormModel): Promise<AssetDetail> {
+    const updated = await firstValueFrom(this.#api.updateAsset(id, toUpdateAssetRequest(model)));
+    this.assets.reload();
+    return updated;
+  }
+
+  async remove(id: string): Promise<void> {
+    await firstValueFrom(this.#api.deleteAsset(id));
+    this.assets.reload();
   }
 }
 ```
 
-## Guard
+## Routes
 
-`core/guards/assets.guard.ts`
+`assets.routes.ts`:
 
 ```ts
-import { inject } from '@angular/core';
-import { CanActivateFn, Router } from '@angular/router';
-import { UserConfigService } from '@lantek360/authentication';
-import { map } from 'rxjs';
-import { AuthService } from '../services/auth/auth.service';
+export const ASSETS_ROUTES: Routes = [
+  {
+    path: '',
+    providers: [AssetsStore, provideTranslocoScope('assets')],
+    children: [
+      { path: '', title: 'assets.list.title', loadComponent: () => import('./asset-list-page/asset-list-page').then((m) => m.AssetListPage) },
+      { path: 'new', title: 'assets.edit.createTitle', canMatch: [roleGuard(ROLES.assetAdmin)], loadComponent: () => import('./asset-edit-page/asset-edit-page').then((m) => m.AssetEditPage) },
+      { path: ':assetId', title: 'assets.detail.title', loadComponent: () => import('./asset-detail-page/asset-detail-page').then((m) => m.AssetDetailPage) },
+      { path: ':assetId/edit', title: 'assets.edit.updateTitle', canMatch: [roleGuard(ROLES.assetAdmin)], loadComponent: () => import('./asset-edit-page/asset-edit-page').then((m) => m.AssetEditPage) },
+    ],
+  },
+];
+```
 
-export const assetsGuard: CanActivateFn = () => {
-  const authService = inject(AuthService);
-  const router = inject(Router);
+Register the feature inside the shell children in `app.routes.ts`, and add the navigation item to `app.navigation.ts` with the **same** roles:
 
-  return inject(UserConfigService).getConfig().pipe(
-    map(() => (authService.isSuperAdmin() || authService.isAdmin()) ? true : router.parseUrl('/unauthorized'))
-  );
+```ts
+// app.routes.ts
+{ path: 'assets', canMatch: [roleGuard(ROLES.assetReader, ROLES.assetAdmin)], loadChildren: () => import('./features/assets/assets.routes').then((m) => m.ASSETS_ROUTES) },
+
+// app.navigation.ts
+{ path: '/assets', labelKey: 'common.nav.assets', icon: 'inventory_2', roles: [ROLES.assetReader, ROLES.assetAdmin] },
+```
+
+Add the role constants to `core/auth/roles.ts`.
+
+## Presentational Component
+
+`ui/asset-status-badge/asset-status-badge.ts`: inputs in, nothing injected.
+
+```ts
+const STATUS_TONES: Record<AssetStatus, 'success' | 'warning' | 'neutral'> = {
+  active: 'success',
+  maintenance: 'warning',
+  retired: 'neutral',
 };
-```
-
-Returning a `UrlTree` is the modern form. When the repo's existing guards use `router.navigateByUrl('/unauthorized'); return false;`, keep that style for consistency.
-
-## Shared Form Component
-
-Used by both add and update pages. `share/components/forms/asset-form/asset-form.component.ts`
-
-```ts
-import { ChangeDetectionStrategy, Component, effect, inject, input, output } from '@angular/core';
-import { NonNullableFormBuilder, ReactiveFormsModule, Validators } from '@angular/forms';
-import { MatButtonModule } from '@angular/material/button';
-import { MatFormFieldModule } from '@angular/material/form-field';
-import { MatInputModule } from '@angular/material/input';
-import { TranslatePipe } from '@ngx-translate/core';
-import { IAssetResponse } from '../../../../core/models/asset/response/asset-response.interface';
-
-export interface IAssetFormValue {
-  readonly name: string;
-  readonly description: string;
-}
 
 @Component({
-  selector: 'app-asset-form',
-  imports: [ReactiveFormsModule, MatFormFieldModule, MatInputModule, MatButtonModule, TranslatePipe],
-  templateUrl: './asset-form.component.html',
-  styleUrl: './asset-form.component.scss',
-  changeDetection: ChangeDetectionStrategy.OnPush,
+  selector: 'app-asset-status-badge',
+  imports: [TranslocoPipe],
+  template: `<span class="badge" [class]="'badge--' + tone()">{{ 'assets.status.' + status() | transloco }}</span>`,
+  styleUrl: './asset-status-badge.scss',
 })
-export class AssetFormComponent {
-  private readonly fb = inject(NonNullableFormBuilder);
-
-  readonly asset = input<IAssetResponse | null>(null);
-  readonly isSaving = input(false);
-  readonly saved = output<IAssetFormValue>();
-  readonly cancelled = output<void>();
-
-  readonly form = this.fb.group({
-    name: ['', [Validators.required, Validators.maxLength(100)]],
-    description: ['', Validators.maxLength(500)],
-  });
-
-  constructor() {
-    // Patches the form when the parent loads the asset asynchronously.
-    effect(() => {
-      const asset = this.asset();
-      if (asset) {
-        this.form.patchValue({ name: asset.name, description: asset.description ?? '' });
-      }
-    });
-  }
-
-  onSubmit(): void {
-    if (this.form.invalid) {
-      this.form.markAllAsTouched();
-      return;
-    }
-    this.saved.emit(this.form.getRawValue());
-  }
-
-  onCancel(): void {
-    this.cancelled.emit();
-  }
+export class AssetStatusBadge {
+  readonly status = input.required<AssetStatus>();
+  protected readonly tone = computed(() => STATUS_TONES[this.status()]);
 }
-```
-
-`asset-form.component.html`
-
-```html
-<form [formGroup]="form" (ngSubmit)="onSubmit()">
-  <mat-form-field appearance="outline">
-    <mat-label>{{ 'assets.form.name' | translate }}</mat-label>
-    <input matInput formControlName="name" data-testid="asset-name" />
-    @if (form.controls.name.hasError('required')) {
-      <mat-error>{{ 'common.validation.required' | translate }}</mat-error>
-    }
-  </mat-form-field>
-
-  <mat-form-field appearance="outline">
-    <mat-label>{{ 'assets.form.description' | translate }}</mat-label>
-    <textarea matInput formControlName="description"></textarea>
-  </mat-form-field>
-
-  <div class="actions">
-    <button mat-button type="button" (click)="onCancel()">{{ 'common.buttons.cancel' | translate }}</button>
-    <button mat-flat-button type="submit" [disabled]="form.invalid || isSaving()" data-testid="asset-save">
-      {{ 'common.buttons.save' | translate }}
-    </button>
-  </div>
-</form>
 ```
 
 ## List Page
 
-`pages/assets/list-assets/list-assets.component.ts`
+`asset-list-page/asset-list-page.ts`:
 
 ```ts
-import { ChangeDetectionStrategy, Component, DestroyRef, OnInit, inject, signal } from '@angular/core';
-import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
-import { FormsModule } from '@angular/forms';
-import { MatButtonModule } from '@angular/material/button';
-import { MatDialog } from '@angular/material/dialog';
-import { MatIconModule } from '@angular/material/icon';
-import { MatPaginatorModule, PageEvent } from '@angular/material/paginator';
-import { MatTableModule } from '@angular/material/table';
-import { Router } from '@angular/router';
-import { TranslatePipe } from '@ngx-translate/core';
-import { EMPTY, Subject, catchError, debounceTime, distinctUntilChanged, filter, finalize, switchMap } from 'rxjs';
-import { IAssetResponse } from '../../../core/models/asset/response/asset-response.interface';
-import { AssetsService } from '../../../core/services/assets/assets.service';
-import { AuthService } from '../../../core/services/auth/auth.service';
-import { ConfirmDialogComponent } from '../../../share/components/dialogs/confirm-dialog/confirm-dialog.component';
-
-const DEFAULT_PAGE_SIZE = 25;
-const FILTER_DEBOUNCE_MS = 300;
-
 @Component({
-  selector: 'app-list-assets',
-  imports: [FormsModule, MatTableModule, MatPaginatorModule, MatButtonModule, MatIconModule, TranslatePipe],
-  templateUrl: './list-assets.component.html',
-  styleUrl: './list-assets.component.scss',
-  changeDetection: ChangeDetectionStrategy.OnPush,
+  selector: 'app-asset-list-page',
+  imports: [RouterLink, MatTableModule, MatPaginatorModule, MatButtonModule, MatIconModule, MatFormFieldModule, MatInputModule, MatProgressBarModule, TranslocoDirective, AssetStatusBadge, EmptyState],
+  templateUrl: './asset-list-page.html',
+  styleUrl: './asset-list-page.scss',
 })
-export class ListAssetsComponent implements OnInit {
-  private readonly assetsService = inject(AssetsService);
-  private readonly authService = inject(AuthService);
-  private readonly dialog = inject(MatDialog);
-  private readonly router = inject(Router);
-  private readonly destroyRef = inject(DestroyRef);
-  private readonly filterChanges = new Subject<string>();
+export class AssetListPage {
+  readonly #store = inject(AssetsStore);
+  readonly #session = inject(AuthSession);
+  readonly #dialog = inject(MatDialog);
+  readonly #notifier = inject(ToastNotifier);
 
-  readonly displayedColumns = ['name', 'tenantName', 'createdAt', 'actions'] as const;
-  readonly assets = signal<IAssetResponse[]>([]);
-  readonly totalCount = signal(0);
-  readonly currentPage = signal(1);
-  readonly pageSize = signal(DEFAULT_PAGE_SIZE);
-  readonly filterText = signal('');
-  readonly isLoading = signal(false);
-  // User config is already loaded: the route guard waits for it.
-  readonly canManage = this.authService.isSuperAdmin() || this.authService.isAdmin();
+  protected readonly displayedColumns = ['code', 'name', 'status', 'actions'];
+  protected readonly pageSizeOptions = PAGE_SIZE_OPTIONS;
+  protected readonly assets = this.#store.items;
+  protected readonly totalCount = this.#store.totalCount;
+  protected readonly query = this.#store.query;
+  protected readonly isLoading = this.#store.assets.isLoading;
+  protected readonly canManage = computed(() => this.#session.hasRole(ROLES.assetAdmin));
 
-  ngOnInit(): void {
-    this.listenToFilterChanges();
-    this.loadAssets();
+  protected search(term: string): void {
+    this.#store.search(term);
   }
 
-  loadAssets(): void {
-    this.isLoading.set(true);
-    this.assetsService
-      .getPaginatedAssets({ page: this.currentPage(), itemsPerPage: this.pageSize(), filter: this.filterText() })
-      .pipe(
-        finalize(() => this.isLoading.set(false)),
-        catchError(() => EMPTY),
-        takeUntilDestroyed(this.destroyRef)
-      )
-      .subscribe(response => {
-        this.assets.set(response.items);
-        this.totalCount.set(response.totalCount);
-      });
+  protected changePage(event: PageEvent): void {
+    this.#store.changePage(event.pageIndex + 1, event.pageSize);
   }
 
-  onFilterChange(text: string): void {
-    this.filterChanges.next(text);
-  }
-
-  onPageChange(event: PageEvent): void {
-    this.currentPage.set(event.pageIndex + 1);
-    this.pageSize.set(event.pageSize);
-    this.loadAssets();
-  }
-
-  goToCreateAsset(): void {
-    this.router.navigate(['/assets/add']);
-  }
-
-  goToEditAsset(asset: IAssetResponse): void {
-    this.router.navigate(['/assets/edit', asset.guid]);
-  }
-
-  onDeleteAsset(asset: IAssetResponse): void {
-    this.dialog
-      .open(ConfirmDialogComponent, { width: '500px', data: { title: 'assets.dialogs.deleteTitle', message: 'assets.dialogs.deleteMessage' } })
-      .afterClosed()
-      .pipe(
-        filter((confirmed): confirmed is true => confirmed === true),
-        switchMap(() => this.assetsService.deleteAsset(asset.guid)),
-        catchError(() => EMPTY),
-        takeUntilDestroyed(this.destroyRef)
-      )
-      .subscribe(() => this.loadAssets());
-  }
-
-  private listenToFilterChanges(): void {
-    this.filterChanges
-      .pipe(debounceTime(FILTER_DEBOUNCE_MS), distinctUntilChanged(), takeUntilDestroyed(this.destroyRef))
-      .subscribe(text => {
-        this.filterText.set(text);
-        this.currentPage.set(1);
-        this.loadAssets();
-      });
+  protected async deleteAsset(asset: AssetSummary): Promise<void> {
+    const confirmed = await firstValueFrom(
+      this.#dialog
+        .open<ConfirmDialog, ConfirmDialogData, boolean>(ConfirmDialog, {
+          data: { titleKey: 'assets.delete.title', messageKey: 'assets.delete.message', confirmKey: 'common.actions.delete', params: { name: asset.name } },
+        })
+        .afterClosed(),
+    );
+    if (!confirmed) {
+      return;
+    }
+    try {
+      await this.#store.remove(asset.id);
+      this.#notifier.success('assets.delete.success', { name: asset.name });
+    } catch {
+      // The interceptor already notified the user; nothing to restore.
+    }
   }
 }
 ```
 
-`list-assets.component.html`
+`asset-list-page.html`:
 
 ```html
-<div class="header">
-  <h2>{{ 'assets.title' | translate }}</h2>
-  @if (canManage) {
-    <button mat-flat-button type="button" (click)="goToCreateAsset()" data-testid="create-asset">
-      {{ 'assets.buttons.create' | translate }}
-    </button>
+<ng-container *transloco="let t; prefix: 'assets.list'">
+  <header class="page-header">
+    <h1>{{ t('title') }}</h1>
+    @if (canManage()) {
+      <a mat-flat-button routerLink="new">{{ t('create') }}</a>
+    }
+  </header>
+
+  <mat-form-field appearance="outline" class="search">
+    <mat-label>{{ t('search') }}</mat-label>
+    <input matInput #searchBox type="search" [value]="query().search" (keyup.enter)="search(searchBox.value)" />
+    <mat-icon matSuffix aria-hidden="true">search</mat-icon>
+  </mat-form-field>
+
+  @if (isLoading()) {
+    <mat-progress-bar mode="indeterminate" [attr.aria-label]="t('loading')" />
   }
-</div>
 
-<input
-  type="search"
-  [ngModel]="filterText()"
-  (ngModelChange)="onFilterChange($event)"
-  [attr.aria-label]="'common.filter' | translate"
-  [placeholder]="'common.filter' | translate" />
-
-<table mat-table [dataSource]="assets()">
-  <ng-container matColumnDef="name">
-    <th mat-header-cell *matHeaderCellDef>{{ 'assets.columns.name' | translate }}</th>
-    <td mat-cell *matCellDef="let asset">{{ asset.name }}</td>
-  </ng-container>
-  <!-- tenantName, createdAt columns follow the same shape -->
-  <ng-container matColumnDef="actions">
-    <th mat-header-cell *matHeaderCellDef></th>
-    <td mat-cell *matCellDef="let asset">
-      @if (canManage) {
-        <button mat-icon-button type="button" (click)="goToEditAsset(asset)" [attr.aria-label]="'common.buttons.edit' | translate">
-          <mat-icon>edit</mat-icon>
-        </button>
-        <button mat-icon-button type="button" (click)="onDeleteAsset(asset)" [attr.aria-label]="'common.buttons.delete' | translate">
-          <mat-icon>delete</mat-icon>
-        </button>
-      }
-    </td>
-  </ng-container>
-  <tr mat-header-row *matHeaderRowDef="displayedColumns"></tr>
-  <tr mat-row *matRowDef="let row; columns: displayedColumns"></tr>
-</table>
-
-@if (!isLoading() && assets().length === 0) {
-  <p class="empty">{{ 'assets.empty' | translate }}</p>
-}
-
-<mat-paginator
-  [length]="totalCount()"
-  [pageSize]="pageSize()"
-  [pageIndex]="currentPage() - 1"
-  [pageSizeOptions]="[10, 25, 50]"
-  (page)="onPageChange($event)">
-</mat-paginator>
+  @if (!isLoading() && assets().length === 0) {
+    <app-empty-state messageKey="assets.list.empty" />
+  } @else {
+    <table mat-table [dataSource]="assets()">
+      <ng-container matColumnDef="code">
+        <th mat-header-cell *matHeaderCellDef scope="col">{{ t('columns.code') }}</th>
+        <td mat-cell *matCellDef="let asset">{{ asset.code }}</td>
+      </ng-container>
+      <ng-container matColumnDef="name">
+        <th mat-header-cell *matHeaderCellDef scope="col">{{ t('columns.name') }}</th>
+        <td mat-cell *matCellDef="let asset"><a [routerLink]="asset.id">{{ asset.name }}</a></td>
+      </ng-container>
+      <ng-container matColumnDef="status">
+        <th mat-header-cell *matHeaderCellDef scope="col">{{ t('columns.status') }}</th>
+        <td mat-cell *matCellDef="let asset"><app-asset-status-badge [status]="asset.status" /></td>
+      </ng-container>
+      <ng-container matColumnDef="actions">
+        <th mat-header-cell *matHeaderCellDef scope="col"><span class="visually-hidden">{{ t('columns.actions') }}</span></th>
+        <td mat-cell *matCellDef="let asset">
+          @if (canManage()) {
+            <a mat-icon-button [routerLink]="[asset.id, 'edit']" [attr.aria-label]="t('edit', { name: asset.name })"><mat-icon>edit</mat-icon></a>
+            <button mat-icon-button type="button" (click)="deleteAsset(asset)" [attr.aria-label]="t('delete', { name: asset.name })"><mat-icon>delete</mat-icon></button>
+          }
+        </td>
+      </ng-container>
+      <tr mat-header-row *matHeaderRowDef="displayedColumns"></tr>
+      <tr mat-row *matRowDef="let row; columns: displayedColumns"></tr>
+    </table>
+    <mat-paginator [length]="totalCount()" [pageIndex]="query().page - 1" [pageSize]="query().pageSize" [pageSizeOptions]="pageSizeOptions" (page)="changePage($event)" />
+  }
+</ng-container>
 ```
 
-Material table structural directives (`*matHeaderCellDef`, `*matCellDef`, `*matRowDef`) are library API and stay as-is.
+For type-ahead search, debounce in the store (a `debounced()` signal or `toObservable(...).pipe(debounceTime(300))` feeding the query) instead of in the template.
 
-## Add/Update Page
+## Detail Page
 
-`pages/assets/update-assets/update-assets.component.ts` (the add page is the same without loading; it maps to `IAssetCreationRequest`)
+`asset-detail-page/asset-detail-page.ts`: the data is used only here, so the resource lives in the page.
 
 ```ts
-import { ChangeDetectionStrategy, Component, DestroyRef, OnInit, inject, input, signal } from '@angular/core';
-import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
-import { Router } from '@angular/router';
-import { EMPTY, catchError, finalize } from 'rxjs';
-import { IAssetUpdateRequest } from '../../../core/models/asset/request/asset-update-request.interface';
-import { IAssetResponse } from '../../../core/models/asset/response/asset-response.interface';
-import { AssetsService } from '../../../core/services/assets/assets.service';
-import { AssetFormComponent, IAssetFormValue } from '../../../share/components/forms/asset-form/asset-form.component';
+@Component({
+  selector: 'app-asset-detail-page',
+  imports: [RouterLink, DatePipe, MatButtonModule, MatProgressBarModule, TranslocoDirective, AssetStatusBadge],
+  templateUrl: './asset-detail-page.html',
+})
+export class AssetDetailPage {
+  readonly #api = inject(AssetsApi);
+  readonly #session = inject(AuthSession);
+
+  readonly assetId = input.required<string>(); // bound from the :assetId route param
+
+  protected readonly asset = rxResource({
+    params: () => this.assetId(),
+    stream: ({ params }) => this.#api.getAsset(params),
+  });
+  protected readonly canManage = computed(() => this.#session.hasRole(ROLES.assetAdmin));
+}
+```
+
+```html
+<ng-container *transloco="let t; prefix: 'assets.detail'">
+  @if (asset.isLoading()) {
+    <mat-progress-bar mode="indeterminate" [attr.aria-label]="t('loading')" />
+  } @else if (asset.error()) {
+    <p role="alert">{{ t('loadError') }}</p>
+    <button mat-button type="button" (click)="asset.reload()">{{ t('retry') }}</button>
+  } @else if (asset.hasValue()) {
+    @let current = asset.value();
+    <h1>{{ current.name }} <app-asset-status-badge [status]="current.status" /></h1>
+    <dl>
+      <dt>{{ t('code') }}</dt><dd>{{ current.code }}</dd>
+      <dt>{{ t('purchasedOn') }}</dt><dd>{{ current.purchasedOn | date: 'mediumDate' }}</dd>
+    </dl>
+    @if (canManage()) {
+      <a mat-flat-button routerLink="edit">{{ t('edit') }}</a>
+    }
+  }
+</ng-container>
+```
+
+## Edit Page (Create and Update)
+
+`asset-edit-page/asset-edit-page.ts`: one page for both modes; `assetId` is undefined on `/new`.
+
+```ts
+@Component({
+  selector: 'app-asset-edit-page',
+  imports: [FormField, FormRoot, MatFormFieldModule, MatInputModule, MatSelectModule, MatButtonModule, TranslocoDirective, TranslocoPipe],
+  templateUrl: './asset-edit-page.html',
+})
+export class AssetEditPage {
+  readonly #api = inject(AssetsApi);
+  readonly #store = inject(AssetsStore);
+  readonly #router = inject(Router);
+  readonly #notifier = inject(ToastNotifier);
+
+  readonly assetId = input<string>();
+
+  protected readonly isEdit = computed(() => this.assetId() !== undefined);
+  protected readonly statuses: readonly AssetStatus[] = ['active', 'maintenance', 'retired'];
+
+  readonly #existing = rxResource({
+    params: () => this.assetId(),
+    stream: ({ params }) => this.#api.getAsset(params),
+  });
+  // Reset the form whenever the loaded asset changes; it stays editable in between.
+  readonly #model = linkedSignal<AssetFormModel>(() =>
+    this.#existing.hasValue() ? toAssetFormModel(this.#existing.value()) : EMPTY_ASSET_FORM,
+  );
+
+  protected readonly assetForm = form(this.#model, assetSchema, {
+    submission: {
+      action: async () => this.#save(),
+      onInvalid: (tree) => tree.errorSummary()[0]?.fieldTree().focusBoundControl(),
+    },
+  });
+
+  protected cancel(): void {
+    void this.#router.navigate(['/assets']);
+  }
+
+  async #save(): Promise<void> {
+    const id = this.assetId();
+    try {
+      const saved = id ? await this.#store.update(id, this.#model()) : await this.#store.create(this.#model());
+      this.#notifier.success(id ? 'assets.edit.updated' : 'assets.edit.created', { name: saved.name });
+      await this.#router.navigate(['/assets', saved.id]);
+    } catch {
+      // The interceptor already notified the user; the form keeps what the user typed.
+    }
+  }
+}
+```
+
+The `submission` options, `errorSummary()` and `focusBoundControl()` follow the Angular 22 Signal Forms API. Verify the names against the installed version.
+
+`asset-edit-page.html`:
+
+```html
+<ng-container *transloco="let t; prefix: 'assets.edit'">
+  <h1>{{ isEdit() ? t('updateTitle') : t('createTitle') }}</h1>
+
+  <form [formRoot]="assetForm" novalidate>
+    <mat-form-field appearance="outline">
+      <mat-label>{{ t('fields.name') }}</mat-label>
+      <input matInput [formField]="assetForm.name" autocomplete="off" />
+      @if (assetForm.name().touched() && assetForm.name().invalid()) {
+        @for (error of assetForm.name().errors(); track error.kind) {
+          <mat-error>{{ t('errors.' + error.kind) }}</mat-error>
+        }
+      }
+    </mat-form-field>
+
+    <mat-form-field appearance="outline">
+      <mat-label>{{ t('fields.code') }}</mat-label>
+      <input matInput [formField]="assetForm.code" />
+      <mat-hint>{{ t('hints.code') }}</mat-hint>
+    </mat-form-field>
+
+    <mat-form-field appearance="outline">
+      <mat-label>{{ t('fields.purchasedOn') }}</mat-label>
+      <input matInput type="date" [formField]="assetForm.purchasedOn" />
+    </mat-form-field>
+
+    <mat-form-field appearance="outline">
+      <mat-label>{{ t('fields.description') }}</mat-label>
+      <textarea matInput rows="4" [formField]="assetForm.description"></textarea>
+    </mat-form-field>
+
+    @if (isEdit()) {
+      <mat-form-field appearance="outline">
+        <mat-label>{{ t('fields.status') }}</mat-label>
+        <mat-select [formField]="assetForm.status">
+          @for (status of statuses; track status) {
+            <mat-option [value]="status">{{ 'assets.status.' + status | transloco }}</mat-option>
+          }
+        </mat-select>
+      </mat-form-field>
+    }
+
+    <div class="actions">
+      <button mat-button type="button" (click)="cancel()">{{ t('cancel') }}</button>
+      <button mat-flat-button type="submit" [disabled]="assetForm().submitting()">{{ t('save') }}</button>
+    </div>
+  </form>
+</ng-container>
+```
+
+Material controls that aren't native inputs (`mat-select`, datepicker) need Signal Forms support in the installed Material version; otherwise wrap them in a `FormValueControl` in `shared/forms/`.
+
+## Confirm Dialog and Empty State (shared)
+
+Create these in `shared/ui/` the first time a feature needs them; later features reuse them.
+
+`shared/ui/confirm-dialog/confirm-dialog.ts`:
+
+```ts
+export interface ConfirmDialogData {
+  readonly titleKey: string;
+  readonly messageKey: string;
+  readonly confirmKey: string;
+  readonly params?: HashMap;
+}
 
 @Component({
-  selector: 'app-update-assets',
-  imports: [AssetFormComponent],
-  template: `<app-asset-form [asset]="asset()" [isSaving]="isSaving()" (saved)="onSaved($event)" (cancelled)="goToList()" />`,
-  changeDetection: ChangeDetectionStrategy.OnPush,
+  selector: 'app-confirm-dialog',
+  imports: [MatDialogModule, MatButtonModule, TranslocoPipe],
+  template: `
+    <h2 mat-dialog-title>{{ data.titleKey | transloco: data.params }}</h2>
+    <mat-dialog-content>{{ data.messageKey | transloco: data.params }}</mat-dialog-content>
+    <mat-dialog-actions align="end">
+      <button mat-button type="button" [mat-dialog-close]="false">{{ 'common.actions.cancel' | transloco }}</button>
+      <button mat-flat-button type="button" [mat-dialog-close]="true" cdkFocusInitial>{{ data.confirmKey | transloco }}</button>
+    </mat-dialog-actions>
+  `,
 })
-export class UpdateAssetsComponent implements OnInit {
-  private readonly assetsService = inject(AssetsService);
-  private readonly router = inject(Router);
-  private readonly destroyRef = inject(DestroyRef);
-
-  // Bound from the :assetGuid route param via withComponentInputBinding().
-  readonly assetGuid = input.required<string>();
-  readonly asset = signal<IAssetResponse | null>(null);
-  readonly isSaving = signal(false);
-
-  ngOnInit(): void {
-    this.assetsService
-      .getAsset(this.assetGuid())
-      .pipe(takeUntilDestroyed(this.destroyRef))
-      .subscribe(asset => this.asset.set(asset));
-  }
-
-  onSaved(value: IAssetFormValue): void {
-    this.isSaving.set(true);
-    this.assetsService
-      .updateAsset(this.toUpdateRequest(value))
-      .pipe(
-        // Already reported to the user by ErrorHandlerService.
-        catchError(() => EMPTY),
-        finalize(() => this.isSaving.set(false)),
-        takeUntilDestroyed(this.destroyRef)
-      )
-      .subscribe(() => this.goToList());
-  }
-
-  goToList(): void {
-    this.router.navigate(['/assets']);
-  }
-
-  private toUpdateRequest(value: IAssetFormValue): IAssetUpdateRequest {
-    return { guid: this.assetGuid(), name: value.name.trim(), description: value.description.trim() || undefined };
-  }
+export class ConfirmDialog {
+  protected readonly data = inject<ConfirmDialogData>(MAT_DIALOG_DATA);
 }
 ```
 
-## Routing
-
-`pages/assets/assets.routing.ts`
+`shared/ui/empty-state/empty-state.ts`:
 
 ```ts
-import { Routes } from '@angular/router';
-
-export const ASSETS_ROUTES: Routes = [
-  { path: '', loadComponent: () => import('./list-assets/list-assets.component').then(m => m.ListAssetsComponent) },
-  { path: 'add', loadComponent: () => import('./add-assets/add-assets.component').then(m => m.AddAssetsComponent) },
-  { path: 'edit/:assetGuid', loadComponent: () => import('./update-assets/update-assets.component').then(m => m.UpdateAssetsComponent) },
-];
-```
-
-`app.routes.ts` (inside the `FullComponent` shell `children`)
-
-```ts
-{
-  path: 'assets',
-  canActivate: [assetsGuard],
-  loadChildren: () => import('./pages/assets/assets.routing').then(m => m.ASSETS_ROUTES)
-},
-```
-
-`app.config.ts` must register `provideRouter(routes, withComponentInputBinding())` for route params to bind to `input()`.
-
-## Menu Entry
-
-`app.config.ts` → `sidebarConfig.menuItems` (roles must match the guard):
-
-```ts
-{
-  state: 'assets',
-  name: 'assets.title',
-  type: menuType.link,
-  icon: 'inventory_2',
-  roles: [environment.superAdminRole, environment.adminRole]
-},
+@Component({
+  selector: 'app-empty-state',
+  imports: [MatIconModule, TranslocoPipe],
+  template: `
+    <div class="empty-state" role="status">
+      <mat-icon aria-hidden="true">{{ icon() }}</mat-icon>
+      <p>{{ messageKey() | transloco }}</p>
+      <ng-content />
+    </div>
+  `,
+})
+export class EmptyState {
+  readonly messageKey = input.required<string>();
+  readonly icon = input('inbox');
+}
 ```
 
 ## i18n
 
-Add to **every** `src/assets/i18n/<locale>.json` (English text as placeholder in locales without a translation yet):
+`public/i18n/assets/en.json` (same keys in every language file). Keys in a scope file are written **without** the scope prefix and used as `assets.<key>`.
 
 ```json
-"assets": {
-  "title": "Assets",
-  "empty": "No assets found",
-  "buttons": { "create": "New asset" },
-  "columns": { "name": "Name", "tenantName": "Tenant", "createdAt": "Created" },
-  "form": { "name": "Name", "description": "Description" },
-  "dialogs": { "deleteTitle": "Delete asset", "deleteMessage": "Are you sure you want to delete this asset?" },
-  "messages": { "created": "Asset created", "updated": "Asset updated", "deleted": "Asset deleted" }
+{
+  "list": {
+    "title": "Assets",
+    "create": "New asset",
+    "search": "Search by name or code",
+    "loading": "Loading assets",
+    "empty": "No assets match your search.",
+    "edit": "Edit {{ name }}",
+    "delete": "Delete {{ name }}",
+    "columns": { "code": "Code", "name": "Name", "status": "Status", "actions": "Actions" }
+  },
+  "detail": { "title": "Asset", "loading": "Loading asset", "loadError": "The asset could not be loaded.", "retry": "Retry", "code": "Code", "purchasedOn": "Purchased on", "edit": "Edit" },
+  "edit": {
+    "createTitle": "New asset",
+    "updateTitle": "Edit asset",
+    "created": "Asset {{ name }} created.",
+    "updated": "Asset {{ name }} updated.",
+    "save": "Save",
+    "cancel": "Cancel",
+    "fields": { "name": "Name", "code": "Code", "purchasedOn": "Purchase date", "description": "Description", "status": "Status" },
+    "hints": { "code": "3–20 letters, digits or hyphens." },
+    "errors": { "required": "This field is required.", "maxLength": "Too long.", "pattern": "Invalid format." }
+  },
+  "delete": { "title": "Delete asset", "message": "Delete {{ name }}? This can't be undone.", "success": "Asset {{ name }} deleted." },
+  "status": { "active": "Active", "maintenance": "In maintenance", "retired": "Retired" }
 }
 ```
+
+Add `common.nav.assets` to the global `public/i18n/<lang>.json` files.
+
+## Specs to Create
+
+| File | Scenarios |
+|---|---|
+| `asset.mappers.spec.ts` | Trims, uppercases code, empty description → `null`, detail → form model |
+| `asset-schema.spec.ts` | Required, max length, pattern; a valid model has no errors |
+| `assets-api.spec.ts` | URL, verb, params (search/sort omitted when empty), body per method; id encoded |
+| `assets-store.spec.ts` | Query updates (search resets page), resource reload after create/update/remove |
+| `asset-list-page.spec.ts` | Renders rows, empty state, paging, delete confirmed/cancelled, actions hidden without role |
+| `asset-detail-page.spec.ts` | Loads by route input, error + retry, edit link by role |
+| `asset-edit-page.spec.ts` | Create vs update mode, form populated on edit, invalid submit focuses first error, success navigates, error keeps the form |
+| `asset-status-badge.spec.ts` | Tone and label per status |

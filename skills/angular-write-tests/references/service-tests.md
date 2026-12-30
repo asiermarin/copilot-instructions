@@ -1,188 +1,223 @@
 # Service Tests
 
-## API Service
+Templates for API clients, stores and facades. Builders such as `anAssetSummary()` live in `src/testing/` and return fresh objects on every call.
+
+## Test Data Builders
 
 ```ts
-import { provideHttpClient } from '@angular/common/http';
-import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
-import { TestBed } from '@angular/core/testing';
-import { throwError } from 'rxjs';
-import { environment } from '../../../../environments/environment';
-import { IPaginatedResponse } from '../../models/paginated-response.interface';
-import { IAssetResponse } from '../../models/asset/response/asset-response.interface';
-import { ErrorHandlerService } from '../error-handler/error-handler.service';
-import { ToastService } from '../toast/toast.service';
-import { AssetsService } from './assets.service';
+// src/testing/builders/asset.builders.ts
+export function anAssetSummary(overrides: Partial<AssetSummary> = {}): AssetSummary {
+  return { id: 'a-1', name: 'Pump', code: 'PMP-01', status: 'active', ...overrides };
+}
 
-const ASSETS_URL = `${environment.subscriptionsApiUri}/api/v1.0/assets`;
-const ASSET: IAssetResponse = {
-  guid: 'a1b2c3',
-  name: 'Laser 01',
-  tenantName: 'Tenant A',
-  createdAt: '2026-01-01T00:00:00Z',
-};
-const PAGED_ASSETS: IPaginatedResponse<IAssetResponse> = { items: [ASSET], totalCount: 1 };
+export function aPagedResult<T>(items: readonly T[], totalCount = items.length): PagedResult<T> {
+  return { items, totalCount };
+}
+```
 
-describe('AssetsService', () => {
-  let service: AssetsService;
-  let httpMock: HttpTestingController;
-  let toastService: jest.Mocked<ToastService>;
-  let errorHandler: jest.Mocked<ErrorHandlerService>;
+## API Client (`HttpTestingController`)
+
+Assert method, URL, query parameters and body; flush a typed response.
+
+```ts
+describe(AssetsApi.name, () => {
+  let api: AssetsApi;
+  let httpTesting: HttpTestingController;
 
   beforeEach(() => {
-    toastService = { showToast: jest.fn() } as unknown as jest.Mocked<ToastService>;
-    errorHandler = {
-      handleError: jest.fn().mockImplementation((error: unknown) => throwError(() => error)),
-    } as unknown as jest.Mocked<ErrorHandlerService>;
-
     TestBed.configureTestingModule({
       providers: [
         provideHttpClient(),
         provideHttpClientTesting(),
-        { provide: ToastService, useValue: toastService },
-        { provide: ErrorHandlerService, useValue: errorHandler },
+        { provide: APP_CONFIG, useValue: { apiBaseUrl: 'https://api.test' } satisfies Partial<AppConfig> },
       ],
     });
-
-    service = TestBed.inject(AssetsService);
-    httpMock = TestBed.inject(HttpTestingController);
+    api = TestBed.inject(AssetsApi);
+    httpTesting = TestBed.inject(HttpTestingController);
   });
 
-  afterEach(() => httpMock.verify());
+  afterEach(() => httpTesting.verify());
 
-  describe('getPaginatedAssets', () => {
-    it('should send page, size and filter as query params when a filter is provided', () => {
+  describe('getAssets', () => {
+    it('should send paging and search parameters when a search term is set', async () => {
       // Arrange
-      let result: IPaginatedResponse<IAssetResponse> | undefined;
+      const expected = aPagedResult([anAssetSummary()]);
+      const result = firstValueFrom(api.getAssets({ page: 2, pageSize: 20, search: 'pump' }));
 
       // Act
-      service.getPaginatedAssets({ page: 2, itemsPerPage: 25, filter: 'laser' }).subscribe(r => (result = r));
-      const req = httpMock.expectOne(r => r.url === `${ASSETS_URL}/paginated`);
-      req.flush(PAGED_ASSETS);
+      const req = httpTesting.expectOne((r) => r.url === 'https://api.test/api/v1/assets');
+      req.flush(expected);
 
       // Assert
       expect(req.request.method).toBe('GET');
       expect(req.request.params.get('page')).toBe('2');
-      expect(req.request.params.get('itemsPerPage')).toBe('25');
-      expect(req.request.params.get('filter')).toBe('laser');
-      expect(result).toEqual(PAGED_ASSETS);
+      expect(req.request.params.get('search')).toBe('pump');
+      await expect(result).resolves.toEqual(expected);
     });
 
-    it('should omit optional params when they are not provided', () => {
-      // Act
-      service.getPaginatedAssets({ page: 1, itemsPerPage: 25 }).subscribe();
-      const req = httpMock.expectOne(r => r.url === `${ASSETS_URL}/paginated`);
-      req.flush(PAGED_ASSETS);
+    it('should omit the search parameter when the term is empty', () => {
+      // Arrange & Act
+      api.getAssets({ page: 1, pageSize: 20, search: '' }).subscribe();
+      const req = httpTesting.expectOne((r) => r.url.endsWith('/api/v1/assets'));
 
       // Assert
-      expect(req.request.params.has('filter')).toBe(false);
-      expect(req.request.params.has('orderBy')).toBe(false);
+      expect(req.request.params.has('search')).toBe(false);
+      req.flush(aPagedResult([]));
     });
   });
 
   describe('deleteAsset', () => {
-    it('should show a success toast when the asset is deleted', () => {
-      // Act
-      service.deleteAsset(ASSET.guid).subscribe();
-      const req = httpMock.expectOne(`${ASSETS_URL}/${ASSET.guid}`);
-      req.flush(null);
+    it('should encode the id when it contains reserved characters', () => {
+      // Arrange & Act
+      api.deleteAsset('a/1').subscribe();
 
       // Assert
+      const req = httpTesting.expectOne('https://api.test/api/v1/assets/a%2F1');
       expect(req.request.method).toBe('DELETE');
-      expect(toastService.showToast).toHaveBeenCalledWith('assets.messages.deleted', 'success');
-    });
-
-    it('should delegate to the error handler and not toast success when the request fails', () => {
-      // Arrange
-      const onError = jest.fn();
-
-      // Act
-      service.deleteAsset(ASSET.guid).subscribe({ error: onError });
-      httpMock.expectOne(`${ASSETS_URL}/${ASSET.guid}`).flush({ message: 'boom' }, { status: 500, statusText: 'Server Error' });
-
-      // Assert
-      expect(errorHandler.handleError).toHaveBeenCalled();
-      expect(onError).toHaveBeenCalled();
-      expect(toastService.showToast).not.toHaveBeenCalled();
+      req.flush(null);
     });
   });
 });
 ```
 
-Per method, cover: URL, HTTP method, params/body, result, success side effect, error delegation.
+`firstValueFrom` subscribes immediately, so the request exists before `expectOne`. Don't test error mapping here; the API client has no `catchError`. Error mapping is tested once in `api-error-interceptor.spec.ts`.
 
-## State Service
-
-No TestBed needed when the service has no dependencies.
+## Store with `rxResource` (unit: mocked API)
 
 ```ts
-import { SelectedAssetStateService } from './selected-asset-state.service';
-
-describe('SelectedAssetStateService', () => {
-  let service: SelectedAssetStateService;
-
-  beforeEach(() => {
-    service = new SelectedAssetStateService();
+function setup() {
+  const api: Mocked<Pick<AssetsApi, 'getAssets' | 'createAsset' | 'deleteAsset'>> = {
+    getAssets: vi.fn().mockReturnValue(of(aPagedResult([anAssetSummary()], 1))),
+    createAsset: vi.fn(),
+    deleteAsset: vi.fn().mockReturnValue(of(undefined)),
+  };
+  TestBed.configureTestingModule({
+    providers: [AssetsStore, { provide: AssetsApi, useValue: api }],
   });
+  return { store: TestBed.inject(AssetsStore), api };
+}
 
-  describe('setSelectedAsset', () => {
-    it('should expose the asset and flag it as selected when an asset is set', () => {
-      // Act
-      service.setSelectedAsset(ASSET);
-
-      // Assert
-      expect(service.selectedAsset()).toEqual(ASSET);
-      expect(service.hasSelectedAsset()).toBe(true);
-    });
-  });
-
-  describe('clearSelectedAsset', () => {
-    it('should reset the selection when it is cleared', () => {
-      // Arrange
-      service.setSelectedAsset(ASSET);
-
-      // Act
-      service.clearSelectedAsset();
-
-      // Assert
-      expect(service.selectedAsset()).toBeNull();
-      expect(service.hasSelectedAsset()).toBe(false);
-    });
-  });
-});
-```
-
-If the service uses `inject()`, create it with `TestBed.inject(...)` instead of `new`.
-
-## Wrapper Service (ErrorHandlerService)
-
-```ts
-describe('ErrorHandlerService', () => {
-  let service: ErrorHandlerService;
-  let toastService: jest.Mocked<ToastService>;
-
-  beforeEach(() => {
-    toastService = { showToast: jest.fn() } as unknown as jest.Mocked<ToastService>;
-    TestBed.configureTestingModule({ providers: [{ provide: ToastService, useValue: toastService }] });
-    service = TestBed.inject(ErrorHandlerService);
-  });
-
-  it.each([
-    [0, 'common.errors.noConnection', 'error'],
-    [500, 'common.errors.server', 'error'],
-    [400, 'common.errors.badRequest', 'warning'],
-  ])('should toast %s as "%s" when the request fails', async (status, messageKey, type) => {
+describe(AssetsStore.name, () => {
+  it('should expose the loaded items when the request succeeds', async () => {
     // Arrange
-    const error = new HttpErrorResponse({ status });
+    const { store } = setup();
 
     // Act
-    const result = firstValueFrom(service.handleError(error));
+    TestBed.tick();
+    await TestBed.inject(ApplicationRef).whenStable();
 
     // Assert
-    await expect(result).rejects.toThrow(messageKey);
-    expect(toastService.showToast).toHaveBeenCalledWith(messageKey, type);
+    expect(store.items()).toEqual([anAssetSummary()]);
+    expect(store.totalCount()).toBe(1);
+  });
+
+  it('should reset to the first page when the search term changes', () => {
+    // Arrange
+    const { store } = setup();
+    store.changePage(3, 20);
+
+    // Act
+    store.search('  pump ');
+
+    // Assert
+    expect(store.query()).toEqual(expect.objectContaining({ search: 'pump', page: 1 }));
+  });
+
+  it('should reload the list when an asset is removed', async () => {
+    // Arrange
+    const { store, api } = setup();
+    TestBed.tick();
+    await TestBed.inject(ApplicationRef).whenStable();
+    api.getAssets.mockClear();
+
+    // Act
+    await store.remove('a-1');
+    TestBed.tick();
+
+    // Assert
+    expect(api.deleteAsset).toHaveBeenCalledWith('a-1');
+    expect(api.getAssets).toHaveBeenCalledTimes(1);
+  });
+
+  it('should propagate the error when the API call fails', async () => {
+    // Arrange
+    const { store, api } = setup();
+    api.deleteAsset.mockReturnValue(throwError(() => new AppError({ kind: 'server', messageKey: 'common.errors.server', status: 500 })));
+
+    // Act & Assert
+    await expect(store.remove('a-1')).rejects.toBeInstanceOf(AppError);
   });
 });
 ```
 
-Use `it.each` for data-driven cases instead of copy-pasted tests.
+Route-scoped stores (`@Service({ autoProvided: false })`) must be listed in `providers`; otherwise `TestBed.inject` fails.
+
+## Resource Error and Loading States (integration: real HTTP layer)
+
+Use `HttpTestingController` when the test covers the full read path, including the interceptor that maps errors.
+
+```ts
+it('should expose an error when the list request fails', async () => {
+  // Arrange
+  TestBed.configureTestingModule({
+    providers: [
+      AssetsStore,
+      provideHttpClient(withInterceptors([apiErrorInterceptor])),
+      provideHttpClientTesting(),
+      { provide: APP_CONFIG, useValue: { apiBaseUrl: '' } },
+      { provide: ToastNotifier, useValue: { error: vi.fn(), success: vi.fn() } },
+    ],
+  });
+  const store = TestBed.inject(AssetsStore);
+  const httpTesting = TestBed.inject(HttpTestingController);
+  TestBed.tick();
+
+  // Act
+  httpTesting.expectOne((r) => r.url === '/api/v1/assets').flush(null, { status: 500, statusText: 'Server Error' });
+  await TestBed.inject(ApplicationRef).whenStable();
+
+  // Assert
+  expect(store.assets.status()).toBe('error');
+  expect(store.assets.error()).toBeInstanceOf(AppError);
+  expect(store.items()).toEqual([]);
+});
+```
+
+For `httpResource`, the pattern is the same: create the resource → `TestBed.tick()` → `expectOne` → `flush` → `whenStable` → assert `value()`, `status()`, `error()`, `isLoading()`.
+
+## Facades and Wrapper Services
+
+Mock the wrapped library through DI and assert the translation from the facade's API to the library call.
+
+```ts
+describe(ToastNotifier.name, () => {
+  function setup() {
+    const snackBar: Mocked<Pick<MatSnackBar, 'open'>> = { open: vi.fn() };
+    TestBed.configureTestingModule({ providers: [{ provide: MatSnackBar, useValue: snackBar }] });
+    return { notifier: TestBed.inject(ToastNotifier), snackBar };
+  }
+
+  it('should show the translated message with assertive politeness when the toast is an error', () => {
+    // Arrange
+    const { notifier, snackBar } = setup();
+
+    // Act
+    notifier.error('common.errors.server');
+
+    // Assert
+    expect(snackBar.open).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.any(String),
+      expect.objectContaining({ politeness: 'assertive', panelClass: 'toast-error' }),
+    );
+  });
+});
+```
+
+The Transloco testing provider is global (`src/test-providers.ts`), so the facade translates with the real `en.json`; assert the English text when it matters.
+
+## Ports and Platform Adapters
+
+- Feature and store specs provide a fake for the port (`{ provide: SecureStorage, useClass: InMemorySecureStorage }`).
+- Adapter specs override the token that supplies the plugin object (`{ provide: NETWORK_PLUGIN, useValue: { getStatus: vi.fn(), addListener: vi.fn() } }`); see `angular-capacitor-mobile`.
+- `DevicePlatform` is replaced with a plain object (`{ isNative: true, platform: signal('android') }`) to cover each presentation branch.

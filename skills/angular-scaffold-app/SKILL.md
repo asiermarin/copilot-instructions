@@ -1,12 +1,12 @@
 ---
 name: angular-scaffold-app
-description: 'Scaffold a new Angular micro-frontend following the organization standard: standalone Angular app with strict TypeScript, SCSS, core/pages/share layout, app.config.ts composition root (router, HTTP, interceptors, i18n, OIDC auth, layout, logging), authenticated shell routes, error/toast/auth wrapper services, runtime environment (env.template.js + envsubst), Jest instead of Karma with coverage thresholds and Sonar reporter, angular-eslint, nginx Dockerfile, k8s base/patches and Azure DevOps pipeline templates. USE FOR: new frontend, new micro-frontend, new Angular app, bootstrap Angular project, migrate Karma to Jest. DO NOT USE FOR: adding a feature to an existing app (use angular-add-feature).'
-argument-hint: 'App name (e.g. Licensing.Assets.Frontend), backend API base URI variable(s), application roles, OIDC client id'
+description: 'Scaffold a new Angular 22 application following the organization standard: zoneless standalone app with strict TypeScript and SCSS, feature-first layout (core / shared / features), app.config.ts composition root, typed runtime configuration (public/config.json loaded before bootstrap), authenticated shell with OIDC, Transloco i18n, Angular Material + Aria, central error handling, Vitest with coverage thresholds and JUnit/Sonar reports, angular-eslint with layer boundaries, nginx container and CI stages. USE FOR: new frontend, new Angular app, bootstrap Angular project, start a web/mobile front end. DO NOT USE FOR: adding a feature to an existing app (use angular-add-feature), migrating an old app in place, .NET solutions (use dotnet-scaffold-solution).'
+argument-hint: 'App name (kebab-case), API base URL, OIDC authority + client id + scopes, application roles, languages, target platforms (web, Android, iOS)'
 ---
 
-# Scaffold an Angular Micro-frontend
+# Scaffold an Angular Application
 
-Follow the `typescript-angular`, `angular-architecture` and `angular-testing` instructions. The folder skeleton and skeleton code are in [project-layout.md](./references/project-layout.md). Config files to copy are in [assets/](./assets/).
+Follow `typescript-angular`, `angular-architecture`, `angular-solid-design` and `angular-testing`. Skeleton code is in [project-layout.md](./references/project-layout.md); files to copy are in [assets/](./assets/).
 
 ## 1. Inputs
 
@@ -14,57 +14,59 @@ Ask for anything missing:
 
 | Input | Example |
 |---|---|
-| Repository / app name | `Licensing.Assets.Frontend` |
-| Component prefix | `app` |
-| Backend API base URI env var(s) | `ASSETS_API_URI` → `assetsApiUri` |
-| OIDC client id and scope | `<guid>`, `openid profile api1` |
-| Application roles | `superAdmin`, `admin`, … |
-| Supported locales | `en-US`, `es-ES`, … (copy the list from the reference repo by default) |
+| App name (kebab-case) | `asset-portal` |
+| Component selector prefix | `app` |
+| API base URL (local) | `https://localhost:5001` |
+| OIDC authority, public client id, scopes | `https://id.example.com/realms/main`, `asset-portal-spa`, `openid profile email offline_access assets.api` |
+| Role claim and application roles | `roles`; `asset-admin`, `asset-reader` |
+| Languages (first = default) | `en`, `es` |
+| Platforms | web only, or web + Android/iOS (Capacitor) |
+| CI system | Azure DevOps or GitHub Actions |
 
 ## 2. Procedure
 
-1. **Create the app** (latest Angular major used by the organization):
+1. **Create the workspace** (Node 24 LTS, latest Angular CLI). Zoneless, Vitest and the esbuild application builder are defaults:
 
    ```powershell
-   npx @angular/cli@latest new <app-name> --style=scss --routing --ssr=false --skip-tests=false --prefix=app
+   npx @angular/cli@latest new <app-name> --style=scss --ssr=false --prefix=app --ai-config=none
    ```
 
-2. **Strict TypeScript.** Make sure `tsconfig.json` has `strict`, `noImplicitOverride`, `noPropertyAccessFromIndexSignature`, `noImplicitReturns`, `noFallthroughCasesInSwitch` and `angularCompilerOptions` `strictInjectionParameters`, `strictInputAccessModifiers`, `strictTemplates` set to `true`.
-3. **Replace Karma with Jest:**
-   - Remove `karma*`, `jasmine*`, `@types/jasmine` packages, `karma.conf.js` and the `test` target in `angular.json`.
-   - `npm i -D jest jest-preset-angular jest-environment-jsdom jest-sonar @types/jest ts-jest`
-   - Copy [jest.config.js](./assets/jest.config.js), [setup.jest.ts](./assets/setup.jest.ts) and [tsconfig.spec.json](./assets/tsconfig.spec.json) to the repo root.
-   - Copy [ngx-translate-core.mock.ts](./assets/ngx-translate-core.mock.ts) to `src/__mocks__/@ngx-translate/core.ts`.
-   - Scripts: `"test": "jest --coverage"`, `"test:watch": "jest --watch"`.
-4. **Lint and formatting:** `npx ng add @angular-eslint/schematics`; copy [.editorconfig](./assets/.editorconfig). Add `"lint": "ng lint"`.
-5. **Dependencies:** Angular Material + CDK, `@ngx-translate/core`, `ngx-translate-multi-http-loader`, organization libraries (`@lantek360/authentication`, `@lantek360/layout`, `@lantek360/logging`), Syncfusion only if grids are needed. Configure the organization npm feed in `.npmrc` (no tokens committed).
-6. **Folder skeleton and skeleton code** from [project-layout.md](./references/project-layout.md):
-   - `core/` (constants, guards, interceptors, models, services: auth, error-handler, toast, shared)
-   - `pages/`
-   - `share/` (components: full-layout, toast, dialogs/confirm-dialog)
-   - `app.config.ts`, `app.routes.ts`, `main.ts`
-7. **Runtime environment:**
-   - Copy [env.template.js](./assets/env.template.js) to `src/assets/` and create `src/assets/environment/env.js` with empty values.
-   - Create `environment.ts`, `environment.development.ts` and `environment.prod.ts` (`prod` reads `window.env`).
-   - Load `assets/environment/env.js` in `index.html` before the app bundle.
-   - Add `fileReplacements` in `angular.json`.
-8. **i18n:** `src/assets/i18n/<locale>.json` for every locale with `common.*` keys. Add the organization layout i18n assets to `angular.json` `assets`.
-9. **Container:** `publish/Dockerfile` (nginx-unprivileged, `envsubst` on `env.template.js` at start), `publish/configuration/nginx/default.conf` (SPA fallback to `index.html`, cache headers, security headers), `publish/docker-compose.yaml` for local runs.
-10. **Kubernetes:** `k8s/base` (deployment, service, pdb, kustomization) and `k8s/patches/{dev,stg,prd}` with the env vars from step 7. Copy from the reference repo and rename.
-11. **Pipelines:** `Pipelines/<app>-pipeline.yaml` + `Pipelines/Templates/Build/{npm-install,run-tests,run-build-prod,generate-artifacts,docker-images}.yaml` and the GitOps templates, copied from the reference repo. Follow `azure-devops-pipelines` instructions.
-12. **README** with run/test/build commands and the env var table (use the `create-readme` skill).
+   The repository already provides AI instructions, so don't generate another set with `--ai-config`.
+2. **Strict compiler.** In `tsconfig.json` confirm `strict`, `noImplicitOverride`, `noPropertyAccessFromIndexSignature`, `noImplicitReturns`, `noFallthroughCasesInSwitch`, and add `resolveJsonModule`. In `angularCompilerOptions` keep `strictTemplates`, `strictInjectionParameters`, `strictInputAccessModifiers`, `strictStandalone`, and set `extendedDiagnostics.defaultCategory` to `error`.
+3. **UI:** `ng add @angular/material` (custom theme with `mat.theme`, typography, density) and `npm i @angular/cdk @angular/aria`.
+4. **Lint and format:** `ng add angular-eslint`; enable the template accessibility config; add the layer rules from [project-layout.md](./references/project-layout.md#eslintconfigjs-dependency-rule) (`npm i -D eslint-plugin-boundaries`). Copy [.editorconfig](./assets/.editorconfig). Optional: Prettier with `prettier-plugin-organize-imports`.
+5. **Unit tests (Vitest):**
+   - `npm i -D @vitest/coverage-v8 vitest-sonar-reporter`.
+   - Copy [vitest-base.config.mts](./assets/vitest-base.config.mts) to the root, [test-providers.ts](./assets/test-providers.ts) to `src/`, [transloco-testing.ts](./assets/transloco-testing.ts) to `src/testing/`, and replace [tsconfig.spec.json](./assets/tsconfig.spec.json).
+   - Configure the `test` target and scripts as in [project-layout.md](./references/project-layout.md#angularjson-relevant-parts).
+6. **Runtime configuration:**
+   - Copy [config.template.json](./assets/config.template.json) to `public/`, create `public/config.json` with local values.
+   - Create `core/config/app-config.ts` and `load-app-config.ts`, then bootstrap from `main.ts` as in [project-layout.md](./references/project-layout.md#srcmaints).
+7. **Core skeleton:** `app.config.ts`, `app.routes.ts`, `app.navigation.ts`, `app.ts`, `core/http`, `core/errors`, `core/notifications`, `core/logging`, `core/layout` (shell, home, forbidden, not-found pages) from [project-layout.md](./references/project-layout.md). Shared UI (`confirm-dialog`, `empty-state`) is created by the first feature that needs it (see `angular-add-feature`).
+8. **i18n:** run the `angular-i18n-transloco` skill (provider function, HTTP loader, title strategy, `common.*` keys for every language, keys-manager config).
+9. **Authentication:** run the `angular-oidc-auth` skill (`provideAppAuth`, `AuthSession`, `authGuard`, `roleGuard`, callback page, `roles.ts`). Register the SPA client in the identity provider with the local and deployed redirect URIs.
+10. **Container:** copy [Dockerfile](./assets/Dockerfile) to `deploy/` and [default.conf](./assets/default.conf) to `deploy/nginx/`. Replace `<app-name>`, pin base images, and add the API/IdP hosts to the CSP/`connect-src` you deploy.
+11. **E2E:** run the `angular-e2e-playwright` skill (config, auth setup, first smoke test, axe scan).
+12. **Mobile (optional):** run the `angular-capacitor-mobile` skill.
+13. **CI pipeline** (follow `azure-devops-pipelines` for Azure DevOps): `npm ci` → `npm run lint` → `npm run i18n:check` → `npm run test:ci` (publish JUnit + coverage, SonarQube analysis) → `npm run build` → Playwright mocked suite → container build, scan and push. Deploy-time variables fill `config.template.json`.
+14. **README** (use the `create-readme` skill): prerequisites, commands, configuration keys table, how to add a feature.
 
 ## 3. Verify
 
 ```powershell
 npm run lint
+npm run test:ci
 npm run build
-npm test
+npm run e2e
+docker build -f deploy/Dockerfile -t <app-name>:local .
+docker run --rm -p 8080:8080 -e API_BASE_URL=https://localhost:5001 -e OIDC_AUTHORITY=https://id.example.com -e OIDC_CLIENT_ID=<client-id> -e OIDC_SCOPE="openid profile" -e OIDC_ROLE_CLAIM=roles -e TELEMETRY_CONNECTION_STRING= <app-name>:local
 ```
 
-- [ ] App boots (`npm start`) and redirects to login; after login the shell renders.
-- [ ] `npm test` passes with coverage thresholds (skeleton services and guards have specs).
-- [ ] No Karma/Jasmine left; no `NgModule` except third-party wrappers.
-- [ ] No secrets in `environment*.ts`, `env.js` or pipelines; runtime values come from env vars.
-- [ ] `docker build` succeeds and the container serves the app with substituted `env.js`.
+- [ ] `npm start` redirects to the identity provider; after login the shell renders with role-filtered navigation.
+- [ ] A missing or placeholder `config.json` shows the bootstrap error page instead of a blank screen.
+- [ ] Coverage thresholds pass; `reports/junit.xml`, `reports/sonar-report.xml` and `coverage/**/lcov.info` exist.
+- [ ] ESLint fails when `shared` imports `core` or a feature imports another feature.
+- [ ] No `zone.js`, Karma, Jest, `NgModule` (except third-party wrappers), `standalone: true` or explicit `OnPush`.
+- [ ] No secrets in the repo; `config.json` holds public values only; `/config.json` is served with `Cache-Control: no-store`.
+- [ ] Axe scan of the shell has no violations; initial bundle is within budget.
 - [ ] First commit: `#<work-item>: build: scaffold <app-name>`.
