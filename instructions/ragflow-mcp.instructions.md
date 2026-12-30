@@ -5,7 +5,7 @@ applyTo: '**'
 
 # RAGFlow knowledge base (MCP)
 
-The `ragflow` MCP server exposes the embedded company knowledge. Known datasets: `Lantek`, `MsinProductions`. Tool descriptions list the current datasets and IDs; use them as the source of truth.
+The `ragflow` MCP server exposes the embedded company knowledge. Known datasets: `[DATASET_NAME_1]`, `[DATASET_NAME_2]`. Tool descriptions list the current datasets and IDs; use them as the source of truth.
 
 ## When to use
 
